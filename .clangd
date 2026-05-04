@@ -1,0 +1,10 @@
+CompileFlags:
+  CompilationDatabase: build/toothbrush_firmware
+  Remove:
+    - "-fno-printf-return-value"
+    - "-fno-freestanding"
+    - "-fno-defer-pop"
+    - "-fmacro-prefix-map=*"
+    - "-Wno-pointer-sign"
+    - "-mfp16-format=ieee"
+    - "-fno-reorder-functions"

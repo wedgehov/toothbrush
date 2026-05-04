@@ -1,0 +1,25 @@
+#ifndef APP_FSM_H
+#define APP_FSM_H
+
+#include <zephyr/smf.h>
+
+enum app_event_type {
+  APP_EVENT_POWER_PRESSED,
+  APP_EVENT_MODE_PRESSED,
+  APP_EVENT_NEXT_PRESSED,
+  APP_EVENT_PREV_PRESSED
+};
+
+extern struct k_msgq app_event_q;
+
+struct toothbrush_app {
+  struct smf_ctx ctx;
+  enum app_event_type current_event;
+  uint8_t current_quadrant;
+};
+
+extern struct toothbrush_app my_toothbrush;
+
+void app_fsm_init(void);
+
+#endif // APP_FSM_H
