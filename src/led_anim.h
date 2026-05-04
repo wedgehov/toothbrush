@@ -7,7 +7,8 @@ enum led_anim_mode {
   ANIM_OFF,
   ANIM_SOLID,
   ANIM_BREATHE_FAST,
-  ANIM_BREATHE_SLOW
+  ANIM_BREATHE_SLOW,
+  ANIM_BLINK_ALL
 };
 
 int led_anim_init(void);

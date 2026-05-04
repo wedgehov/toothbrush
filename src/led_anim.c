@@ -25,6 +25,7 @@ static enum led_anim_mode current_anim = ANIM_OFF;
 static int brightness = 0;
 static int fade_step = 0;
 static uint8_t active_quadrant = 1;
+static int tick_counter = 0;
 
 static struct k_work_delayable led_anim_work;
 
@@ -43,6 +44,13 @@ static void led_anim_handler(struct k_work *work) {
     active_pulse = 0;
   } else if (anim == ANIM_SOLID) {
     active_pulse = pwm_leds[0].period;
+  } else if (anim == ANIM_BLINK_ALL) {
+    tick_counter++;
+    if (tick_counter >= 5) { /* 5 ticks * 20ms = 100ms */
+      tick_counter = 0;
+      brightness = (brightness == 0) ? 100 : 0;
+    }
+    active_pulse = ((uint64_t)pwm_leds[0].period * brightness) / 100;
   } else {
     brightness += fade_step;
     if (brightness >= 100) {
@@ -58,7 +66,9 @@ static void led_anim_handler(struct k_work *work) {
 
   for (int i = 0; i < 4; i++) {
     /* active_quadrant is 1-indexed (1, 2, 3, 4) */
-    if (anim != ANIM_OFF && (i + 1) == quadrant) {
+    if (anim == ANIM_BLINK_ALL) {
+      pwm_set_pulse_dt(&pwm_leds[i], (uint32_t)active_pulse);
+    } else if (anim != ANIM_OFF && (i + 1) == quadrant) {
       pwm_set_pulse_dt(&pwm_leds[i], (uint32_t)active_pulse);
     } else {
       pwm_set_pulse_dt(&pwm_leds[i], 0);
@@ -77,6 +87,9 @@ void set_led_anim(enum led_anim_mode mode) {
     fade_step = FADE_STEP_FAST;
   } else if (mode == ANIM_BREATHE_SLOW) {
     fade_step = FADE_STEP_SLOW;
+  } else if (mode == ANIM_BLINK_ALL) {
+    brightness = 100;
+    tick_counter = 0;
   }
   k_spin_unlock(&anim_lock, key);
 
