@@ -10,8 +10,9 @@ This project is a hands-on study of professional embedded patterns:
 debouncing**, and **decoupled event-driven architecture** using Zephyr's
 State Machine Framework (SMF), `k_msgq`, and `k_poll`.
 
-> Phase 1 (this milestone): hardware + state machines, no Bluetooth yet.
-> Phase 2 (next): expose the toothbrush as a BLE peripheral.
+> Phase 1: hardware + state machines.
+> Phase 2 (this milestone): BLE peripheral with a custom GATT service.
+> Phase 3 (next): companion mobile app.
 
 ---
 
@@ -84,6 +85,14 @@ flowchart LR
         WORK[Workqueue handler<br/>50 Hz tick]
     end
 
+    subgraph BLE [ble_service.c]
+        BLEFSM[BLE FSM<br/>ADVERTISING / CONNECTED]
+        BLEGATT[GATT Server<br/>State + Command]
+    end
+
+    PHONE((Phone)) <-->|BLE radio| BLEGATT
+    PHONE <-->|BLE radio| BLEFSM
+
     BTN --> GPIOISR
     GPIOISR -->|button_event_q| ROUTER
     TIMERISR -->|button_event_q| ROUTER
@@ -94,27 +103,34 @@ flowchart LR
     DBFSM -->|button_pressed_q| ROUTER
     ROUTER -->|translate to app event| APPFSM
     APPTIMER -->|app_event_q| ROUTER
+    BLEGATT -->|app_event_q| ROUTER
+    BLEFSM -->|ble_event_q| ROUTER
     ROUTER -->|dispatch| APPFSM
+    ROUTER -->|dispatch| BLEFSM
 
     APPFSM -->|set_led_anim<br/>led_anim_set_quadrant| WORK
+    APPFSM -->|ble_publish_state| BLEGATT
     WORK --> LED
 ```
 
-### The Three Queues
+### The Four Queues
 
-| Queue                | Producer                              | Consumer        | Payload                   |
-| -------------------- | ------------------------------------- | --------------- | ------------------------- |
-| `button_event_q`     | GPIO ISRs, debounce `k_timer` ISRs    | Debounce FSMs   | `struct button_event`     |
-| `button_pressed_q`   | Debounce FSM (`IDLE` state)           | `main` router   | `enum button_id`          |
-| `app_event_q`        | `main` router, brushing `k_timer`     | App HSM         | `enum app_event_type`     |
+| Queue                | Producer                                       | Consumer        | Payload                   |
+| -------------------- | ---------------------------------------------- | --------------- | ------------------------- |
+| `button_event_q`     | GPIO ISRs, debounce `k_timer` ISRs             | Debounce FSMs   | `struct button_event`     |
+| `button_pressed_q`   | Debounce FSM (`IDLE` state)                    | `main` router   | `enum button_id`          |
+| `app_event_q`        | `main` router, brushing `k_timer`, BLE writes  | App HSM         | `enum app_event_type`     |
+| `ble_event_q`        | Zephyr connection callbacks                    | BLE FSM         | `enum ble_event_type`     |
 
 Why three queues instead of one? **Each layer speaks its own vocabulary.**
 The debounce layer deals in raw electrical edges. The router translates
 *"button N was pressed"* into a semantic application event
 (*"power was pressed"*). The application FSM only ever sees clean,
 high-level intent. This separation makes each layer independently testable
-and replaceable — when we add BLE, the BLE module can simply enqueue events
-directly into `app_event_q` without knowing anything about buttons.
+and replaceable — for example, the BLE module enqueues `app_event_q` events
+directly when the phone writes to the Command characteristic, so the
+application HSM cannot tell whether a press came from a real button or
+from the phone.
 
 ### Why `k_poll`?
 
@@ -128,7 +144,8 @@ to sleep.
 
 ## State Machines
 
-This firmware contains **two** state machines that run as Active Objects.
+This firmware contains **three** state machines that all run as Active
+Objects driven by `main.c`'s `k_poll` router.
 
 ### 1. Per-Button Debounce FSM (`button_debounce.c`)
 
@@ -181,25 +198,95 @@ stateDiagram-v2
         for all child modes:
         - POWER_PRESSED to OFF
         - NEXT/PREV to rotate quadrant
-        - TIMER_EXPIRED to DONE
-        entry: start 2 min timer
-        exit:  stop 2 min timer
+        - TIMER_EXPIRED ticks elapsed_seconds++,
+          republishes State, transitions to DONE at 120
+        entry: start 1 Hz periodic timer, elapsed=0
+        exit:  stop the timer
     end note
 
     ACTIVE --> OFF : POWER_PRESSED
-    ACTIVE --> DONE : TIMER_EXPIRED (2 min)
+    ACTIVE --> DONE : elapsed_seconds == 120
 
     DONE --> OFF : TIMER_EXPIRED (3 s) or POWER_PRESSED
     note right of DONE
         entry: blink all LEDs,
-        start 3 s timer
+        start 3 s single-shot timer
     end note
 ```
 
-The 2-minute timer is started on entry to `ACTIVE` and stopped on exit, so
-it's automatically cancelled if the user turns the brush off early. When it
-fires, the FSM transitions to `DONE`, which blinks all 4 LEDs for 3 seconds
-before powering off.
+The brushing session timer is a **single periodic `k_timer`** that ticks at
+1 Hz while the FSM is in `ACTIVE`. Each tick increments `elapsed_seconds`
+and republishes the State characteristic over BLE so the phone can render
+a live progress indicator. When `elapsed_seconds` hits the session length
+(120 s) the FSM transitions to `DONE`, which blinks all 4 LEDs for 3
+seconds before powering off. Exiting `ACTIVE` (early power-off, or
+transition to `DONE`) stops the periodic ticker; `DONE` re-uses the same
+`k_timer` as a single-shot 3-second blink timer.
+
+### 3. BLE Connection FSM (`ble_service.c`)
+
+A small two-state FSM that owns the radio's connection lifecycle. Its only
+job is to make sure advertising is automatically restarted whenever a
+central disconnects.
+
+```mermaid
+stateDiagram-v2
+    [*] --> ADVERTISING : ble_service_init() / bt_le_adv_start
+    ADVERTISING --> CONNECTED : BLE_EVT_CONNECTED
+    note right of CONNECTED
+        Zephyr stops advertising
+        automatically when a peripheral
+        connection is established.
+    end note
+    CONNECTED --> ADVERTISING : BLE_EVT_DISCONNECTED / bt_le_adv_start
+```
+
+**Key idea:** the radio re-arming logic lives in `ADVERTISING`'s entry
+action, so the *same* code path runs at boot and after every disconnect.
+This is the textbook reason to use entry actions in a state machine.
+
+---
+
+## Bluetooth GATT Profile
+
+The toothbrush is exposed as a BLE peripheral named **`Toothbrush`** with
+one custom 128-bit service. UUID base:
+`a6c5e9f2-7d4b-4a89-ba37-1c5f2ae311XX`.
+
+| Char     | UUID suffix | Properties           | Payload    | Direction        |
+| -------- | ----------- | -------------------- | ---------- | ---------------- |
+| State    | `…01`       | Read + Notify        | 4 bytes    | Toothbrush → App |
+| Command  | `…02`       | Write / Write-no-rsp | 1 byte     | App → Toothbrush |
+
+Each characteristic also carries a Bluetooth-standard
+*Characteristic User Description* (CUD, `0x2901`) descriptor so that
+generic GATT browsers (nRF Connect, LightBlue, etc.) display them as
+"Toothbrush State" and "Toothbrush Command" rather than as raw UUIDs.
+
+**State payload** (4 bytes, little-endian):
+
+| Byte(s) | Field             | Range / values                                         |
+| ------- | ----------------- | ------------------------------------------------------ |
+| `0`     | mode              | `0=OFF, 1=CLEAN, 2=WHITE, 3=GUM_CARE, 4=DONE`          |
+| `1`     | quadrant          | `1..4`                                                 |
+| `2..3`  | elapsed_seconds   | `uint16` LE, seconds since the brushing session started; `0` while OFF, pinned to the session length (`120`) while DONE |
+
+Notifications are emitted on every meaningful change:
+- mode change (entering OFF / CLEAN / WHITE / GUM_CARE / DONE),
+- quadrant rotation (NEXT / PREV),
+- once per second while the toothbrush is in `ACTIVE`, so the phone can
+  drive a live progress indicator without polling.
+
+**Command payload** is a single byte that maps 1:1 to the physical buttons
+and is fed into `app_event_q`, so the application HSM cannot tell whether
+a press came from hardware or from the phone:
+
+| Byte | Effect                  |
+| ---- | ----------------------- |
+| `0x01` | POWER (toggle ON/OFF) |
+| `0x02` | MODE (cycle modes)    |
+| `0x03` | NEXT quadrant         |
+| `0x04` | PREV quadrant         |
 
 ---
 
@@ -210,29 +297,41 @@ src/
 ├── main.c              # k_poll router, queue definitions, init
 ├── button_debounce.[ch]# 4x debounce FSM, GPIO + timer ISRs
 ├── app_fsm.[ch]        # Application HSM, brushing timer
-└── led_anim.[ch]       # PWM LED animations on a workqueue
+├── led_anim.[ch]       # PWM LED animations on a workqueue
+└── ble_service.[ch]    # GATT service, advertising, command/state bridge
 ```
 
 Modules are intentionally decoupled:
 
 - `button_debounce` knows nothing about the application — it just publishes
   *"button X was pressed"*.
-- `app_fsm` knows nothing about hardware — it just consumes app events and
-  calls into `led_anim`.
-- `led_anim` knows nothing about the rest — it just renders animations.
-- `main.c` is the only file that knows about all three.
+- `app_fsm` knows nothing about hardware — it consumes app events and calls
+  into `led_anim` and `ble_service`.
+- `led_anim` is a pure active object: only its own workqueue handler reads
+  or writes animation state; everything else goes through an internal
+  command queue.
+- `ble_service` runs its own small FSM (ADVERTISING / CONNECTED) that
+  re-arms the radio after every disconnect. It also translates GATT writes
+  into events on `app_event_q` and forwards application state changes via
+  `bt_gatt_notify`. It does not share any data structures with the rest of
+  the firmware.
+- `main.c` is the only file that knows about all the others.
 
 ### Concurrency Notes
 
-- **`led_anim` shared state is protected by a `k_spinlock`.** The animation
-  variables (`current_anim`, `fade_step`, `active_quadrant`, etc.) are
-  written by the app thread and read by the system workqueue thread. The
-  spinlock is held only long enough to snapshot the variables into local
-  copies — the slow PWM hardware writes happen *outside* the lock.
+- **`led_anim` has zero shared state.** The animation variables are
+  exclusively owned by the workqueue handler. Public functions enqueue
+  commands into a private message queue and wake the handler, so no locks
+  are needed. (Earlier revisions used a `k_spinlock`; the active-object
+  refactor removed it entirely.)
 - **ISR-safe overflow accounting.** Because `CONFIG_LOG_MODE_IMMEDIATE=y`,
   calling `LOG_*` from an ISR can block on the log backend. Drops from
   `enqueue_button_event` (ISR context) increment an `atomic_t` counter
   instead, exposed via `button_debounce_get_dropped_events()`.
+- **BLE thread context.** GATT write callbacks run on the BT RX thread, so
+  the command-write handler enqueues the translated event with `K_NO_WAIT`
+  and returns immediately. `bt_gatt_notify` is also non-blocking — the
+  controller buffers the notification in its own TX queue.
 
 ---
 
@@ -252,8 +351,16 @@ configuration.
 | `CONFIG_POLL=y`                 | `k_poll` in the router                             |
 | `CONFIG_SMF=y`                  | State Machine Framework                            |
 | `CONFIG_SMF_ANCESTOR_SUPPORT=y` | Hierarchical states for the application FSM       |
+| `CONFIG_BT=y`                   | Bluetooth Low Energy                               |
+| `CONFIG_BT_PERIPHERAL=y`        | Peripheral role (advertise + accept connections)   |
+| `CONFIG_BT_DEVICE_NAME`         | Advertised device name                             |
+| `CONFIG_BT_MAX_CONN=1`          | Single concurrent central                          |
 | `CONFIG_LOG=y`                  | Logging                                            |
 | `CONFIG_LOG_MODE_IMMEDIATE=y`   | Synchronous log output (drives ISR-safety design)  |
+
+> Note: with NCS sysbuild, enabling `CONFIG_BT=y` automatically builds and
+> flashes the `ipc_radio` image to the nRF5340 network core, which runs the
+> Bluetooth controller. No manual sysbuild config is required.
 
 ### Devicetree overlay (`app.overlay`)
 
@@ -265,8 +372,10 @@ Defines the four button aliases and three additional `pwm_ledN` nodes
 
 ## What's Next
 
-- **Phase 2 — BLE peripheral.** Expose toothbrush state and accept commands
-  over GATT. The application FSM does not need to change — BLE will be just
-  another producer for `app_event_q`.
 - **Phase 3 — Companion mobile app.** Drive and observe the toothbrush from
-  a phone, optionally backed by an AI service.
+  a phone (e.g. native Swift / SwiftUI on iOS using CoreBluetooth) by
+  subscribing to the State characteristic and writing to the Command
+  characteristic. The on-device firmware should not need any further
+  changes.
+- **Optional polish.** Pairing/bonding, OTA DFU via MCUmgr, and persisting
+  the last-used mode across power cycles.

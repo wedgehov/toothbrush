@@ -17,6 +17,9 @@ struct toothbrush_app {
   struct smf_ctx ctx;
   enum app_event_type current_event;
   uint8_t current_quadrant;
+  uint8_t current_mode; /* TB_MODE_* code (see ble_service.h) */
+  uint16_t
+      elapsed_seconds; /* Seconds elapsed in the current brushing session */
   struct k_timer state_timer;
 };
 

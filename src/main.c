@@ -3,6 +3,7 @@
 #include <zephyr/smf.h>
 
 #include "app_fsm.h"
+#include "ble_service.h"
 #include "button_debounce.h"
 #include "led_anim.h"
 
@@ -12,10 +13,11 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 K_MSGQ_DEFINE(button_event_q, sizeof(struct button_event), 20, 4);
 K_MSGQ_DEFINE(button_pressed_q, sizeof(enum button_id), 10, 4);
 K_MSGQ_DEFINE(app_event_q, sizeof(enum app_event_type), 10, 4);
+K_MSGQ_DEFINE(ble_event_q, sizeof(enum ble_event_type), 8, 4);
 
 int main(void) {
   LOG_INF("Toothbrush Emulator Firmware Starting...");
-  LOG_INF("Phase 1: Hardware & State Machine (No BLE yet)");
+  LOG_INF("Phase 2: Hardware + BLE peripheral");
 
   int err;
 
@@ -31,6 +33,12 @@ int main(void) {
     return err;
   }
 
+  err = ble_service_init();
+  if (err != 0) {
+    LOG_ERR("BLE service init failed: %d", err);
+    return err;
+  }
+
   app_fsm_init();
 
   struct k_poll_event poll_events[] = {
@@ -42,6 +50,8 @@ int main(void) {
                                       &button_pressed_q, 0),
       K_POLL_EVENT_STATIC_INITIALIZER(K_POLL_TYPE_MSGQ_DATA_AVAILABLE,
                                       K_POLL_MODE_NOTIFY_ONLY, &app_event_q, 0),
+      K_POLL_EVENT_STATIC_INITIALIZER(K_POLL_TYPE_MSGQ_DATA_AVAILABLE,
+                                      K_POLL_MODE_NOTIFY_ONLY, &ble_event_q, 0),
   };
 
   while (1) {
@@ -97,6 +107,15 @@ int main(void) {
         smf_run_state(SMF_CTX(&my_toothbrush));
       }
       poll_events[2].state = K_POLL_STATE_NOT_READY;
+    }
+
+    if (poll_events[3].state == K_POLL_STATE_MSGQ_DATA_AVAILABLE) {
+      enum ble_event_type ble_ev;
+      while (k_msgq_get(&ble_event_q, &ble_ev, K_NO_WAIT) == 0) {
+        my_ble_fsm.current_event = ble_ev;
+        smf_run_state(SMF_CTX(&my_ble_fsm));
+      }
+      poll_events[3].state = K_POLL_STATE_NOT_READY;
     }
   }
 
