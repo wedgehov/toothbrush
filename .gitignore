@@ -11,3 +11,7 @@ DerivedData/
 build/
 *.xcuserstate
 .swiftpm/xcode/xcuserdata/
+
+# xcode-build-server (Swift LSP bridge for non-Xcode editors)
+# Contains absolute paths to the user's machine; regenerated per checkout.
+buildServer.json
