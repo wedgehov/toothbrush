@@ -1,5 +1,5 @@
 CompileFlags:
-  CompilationDatabase: build/toothbrush_firmware
+  CompilationDatabase: build/firmware
   Remove:
     - "-fno-printf-return-value"
     - "-fno-freestanding"
