@@ -1,5 +1,4 @@
 #include "ble_service.h"
-#include "app_fsm.h"
 
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
@@ -15,22 +14,29 @@ LOG_MODULE_REGISTER(ble_service, LOG_LEVEL_INF);
 /* ------------------------------------------------------------------------- */
 
 /* Custom 128-bit UUIDs for the Toothbrush GATT profile.
- * Service:    a6c5e9f2-7d4b-4a89-ba37-1c5f2ae31100
- * State char: a6c5e9f2-7d4b-4a89-ba37-1c5f2ae31101  (Read + Notify, 2 bytes)
- * Cmd char:   a6c5e9f2-7d4b-4a89-ba37-1c5f2ae31102  (Write, 1 byte)
+ * Service:        a6c5e9f2-7d4b-4a89-ba37-1c5f2ae31100
+ * State char:     a6c5e9f2-7d4b-4a89-ba37-1c5f2ae31101  (Read + Notify, 4
+ * bytes) Duration char:  a6c5e9f2-7d4b-4a89-ba37-1c5f2ae31103  (Read + Write, 2
+ * bytes)
+ *
+ * The toothbrush is intentionally not remote-controllable over BLE: the
+ * physical buttons are the only way to change the running mode or quadrant.
+ * The phone is restricted to observing State and configuring the brushing
+ * session length via the Duration characteristic.
  */
 #define BT_UUID_TB_SERVICE_VAL                                                 \
   BT_UUID_128_ENCODE(0xa6c5e9f2, 0x7d4b, 0x4a89, 0xba37, 0x1c5f2ae31100)
 #define BT_UUID_TB_STATE_VAL                                                   \
   BT_UUID_128_ENCODE(0xa6c5e9f2, 0x7d4b, 0x4a89, 0xba37, 0x1c5f2ae31101)
-#define BT_UUID_TB_CMD_VAL                                                     \
-  BT_UUID_128_ENCODE(0xa6c5e9f2, 0x7d4b, 0x4a89, 0xba37, 0x1c5f2ae31102)
+#define BT_UUID_TB_DURATION_VAL                                                \
+  BT_UUID_128_ENCODE(0xa6c5e9f2, 0x7d4b, 0x4a89, 0xba37, 0x1c5f2ae31103)
 
 static struct bt_uuid_128 tb_service_uuid =
     BT_UUID_INIT_128(BT_UUID_TB_SERVICE_VAL);
 static struct bt_uuid_128 tb_state_uuid =
     BT_UUID_INIT_128(BT_UUID_TB_STATE_VAL);
-static struct bt_uuid_128 tb_cmd_uuid = BT_UUID_INIT_128(BT_UUID_TB_CMD_VAL);
+static struct bt_uuid_128 tb_duration_uuid =
+    BT_UUID_INIT_128(BT_UUID_TB_DURATION_VAL);
 
 /* Cached state value, served on Read and broadcast on Notify.
  * Layout (4 bytes, little-endian):
@@ -41,13 +47,17 @@ static struct bt_uuid_128 tb_cmd_uuid = BT_UUID_INIT_128(BT_UUID_TB_CMD_VAL);
  */
 static uint8_t state_value[4] = {TB_MODE_OFF, 1, 0, 0};
 
-/* Phone -> Toothbrush command codes. */
-enum tb_cmd_code {
-  TB_CMD_POWER = 0x01,
-  TB_CMD_MODE = 0x02,
-  TB_CMD_NEXT = 0x03,
-  TB_CMD_PREV = 0x04,
-};
+/* Brushing session length, in seconds. The phone reads/writes this through
+ * the Duration characteristic; app_fsm consults it via
+ * ble_get_brushing_duration() at every 1 Hz tick.
+ */
+#define DURATION_DEFAULT_SECONDS 120
+#define DURATION_MIN_SECONDS 30
+#define DURATION_MAX_SECONDS 600
+
+static uint16_t brushing_duration_seconds = DURATION_DEFAULT_SECONDS;
+
+uint16_t ble_get_brushing_duration(void) { return brushing_duration_seconds; }
 
 static ssize_t tb_state_read(struct bt_conn *conn,
                              const struct bt_gatt_attr *attr, void *buf,
@@ -56,41 +66,40 @@ static ssize_t tb_state_read(struct bt_conn *conn,
                            sizeof(state_value));
 }
 
-static ssize_t tb_cmd_write(struct bt_conn *conn,
-                            const struct bt_gatt_attr *attr, const void *buf,
-                            uint16_t len, uint16_t offset, uint8_t flags) {
+static ssize_t tb_duration_read(struct bt_conn *conn,
+                                const struct bt_gatt_attr *attr, void *buf,
+                                uint16_t len, uint16_t offset) {
+  uint8_t bytes[2] = {(uint8_t)(brushing_duration_seconds & 0xff),
+                      (uint8_t)(brushing_duration_seconds >> 8)};
+  return bt_gatt_attr_read(conn, attr, buf, len, offset, bytes, sizeof(bytes));
+}
+
+static ssize_t tb_duration_write(struct bt_conn *conn,
+                                 const struct bt_gatt_attr *attr,
+                                 const void *buf, uint16_t len, uint16_t offset,
+                                 uint8_t flags) {
   ARG_UNUSED(conn);
   ARG_UNUSED(attr);
   ARG_UNUSED(flags);
 
-  if (offset != 0 || len != 1) {
+  if (offset != 0 || len != 2) {
     return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
   }
 
-  uint8_t cmd = ((const uint8_t *)buf)[0];
-  enum app_event_type ev;
+  const uint8_t *b = (const uint8_t *)buf;
+  uint16_t value = (uint16_t)b[0] | ((uint16_t)b[1] << 8);
 
-  switch (cmd) {
-  case TB_CMD_POWER:
-    ev = APP_EVENT_POWER_PRESSED;
-    break;
-  case TB_CMD_MODE:
-    ev = APP_EVENT_MODE_PRESSED;
-    break;
-  case TB_CMD_NEXT:
-    ev = APP_EVENT_NEXT_PRESSED;
-    break;
-  case TB_CMD_PREV:
-    ev = APP_EVENT_PREV_PRESSED;
-    break;
-  default:
-    LOG_WRN("Unknown BLE command: 0x%02x", cmd);
+  /* Clamp to a sensible window so a malformed app cannot configure a 0 s or
+   * 18-hour brushing session.
+   */
+  if (value < DURATION_MIN_SECONDS || value > DURATION_MAX_SECONDS) {
+    LOG_WRN("Rejected brushing duration %u s (allowed %u..%u)", value,
+            DURATION_MIN_SECONDS, DURATION_MAX_SECONDS);
     return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
   }
 
-  if (k_msgq_put(&app_event_q, &ev, K_NO_WAIT) != 0) {
-    LOG_WRN("Dropped BLE command (app_event_q full): %d", ev);
-  }
+  brushing_duration_seconds = value;
+  LOG_INF("Brushing duration set to %u s", value);
   return len;
 }
 
@@ -112,11 +121,11 @@ BT_GATT_SERVICE_DEFINE(tb_svc,
     BT_GATT_CCC(tb_state_ccc_changed,
                 BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
     BT_GATT_CUD("Toothbrush State", BT_GATT_PERM_READ),
-    BT_GATT_CHARACTERISTIC(&tb_cmd_uuid.uuid,
-                           BT_GATT_CHRC_WRITE | BT_GATT_CHRC_WRITE_WITHOUT_RESP,
-                           BT_GATT_PERM_WRITE,
-                           NULL, tb_cmd_write, NULL),
-    BT_GATT_CUD("Toothbrush Command", BT_GATT_PERM_READ),
+    BT_GATT_CHARACTERISTIC(&tb_duration_uuid.uuid,
+                           BT_GATT_CHRC_READ | BT_GATT_CHRC_WRITE,
+                           BT_GATT_PERM_READ | BT_GATT_PERM_WRITE,
+                           tb_duration_read, tb_duration_write, NULL),
+    BT_GATT_CUD("Brushing Duration (s)", BT_GATT_PERM_READ),
 );
 /* clang-format on */
 
@@ -126,9 +135,14 @@ BT_GATT_SERVICE_DEFINE(tb_svc,
  *   [2] state value                  <-- STATE_VALUE_ATTR
  *   [3] state CCC (0x2902)
  *   [4] state CUD (0x2901, "Toothbrush State")
- *   [5] command characteristic declaration
- *   [6] command value
- *   [7] command CUD (0x2901, "Toothbrush Command")
+ *   [5] duration characteristic declaration
+ *   [6] duration value
+ *   [7] duration CUD (0x2901, "Brushing Duration (s)")
+ *
+ * Note: only standard Write (with response) is exposed on the Duration
+ * characteristic; Write-Without-Response is intentionally omitted so the
+ * phone is forced to wait for an ACK before updating its UI, keeping the
+ * app's local state in sync with the toothbrush.
  *
  * The CUD descriptors are read-only strings the central can fetch to label
  * each characteristic in its UI; they do not affect the notify/write paths.

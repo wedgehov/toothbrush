@@ -45,4 +45,10 @@ int ble_service_init(void);
 void ble_publish_state(uint8_t mode, uint8_t quadrant,
                        uint16_t elapsed_seconds);
 
+/* Return the currently configured brushing-session length, in seconds.
+ * Backed by the BLE Duration characteristic; defaults to 120 s and is
+ * clamped on write to a sensible range (see ble_service.c).
+ */
+uint16_t ble_get_brushing_duration(void);
+
 #endif // BLE_SERVICE_H

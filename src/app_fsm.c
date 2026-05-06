@@ -5,9 +5,6 @@
 
 LOG_MODULE_REGISTER(app_fsm, LOG_LEVEL_INF);
 
-/* Total brushing session length, in seconds. */
-#define BRUSHING_DURATION_SECONDS 120
-
 enum app_state_index {
   APP_STATE_OFF,
   APP_STATE_ACTIVE,
@@ -30,8 +27,9 @@ static void app_active_entry(void *o) {
   /* OFF (and app_fsm_init) already resets current_quadrant to 1, so a new
    * brushing session always starts at quadrant 1 here. We sync the LEDs and
    * start a 1 Hz periodic ticker; each tick increments elapsed_seconds and
-   * republishes the State characteristic. When elapsed reaches
-   * BRUSHING_DURATION_SECONDS, ACTIVE transitions to DONE. The child
+   * republishes the State characteristic. When elapsed reaches the
+   * configured brushing duration (settable over BLE via the Duration
+   * characteristic, default 120 s), ACTIVE transitions to DONE. The child
    * state's entry publishes the initial (mode, quadrant, elapsed=0).
    */
   app->elapsed_seconds = 0;
@@ -59,7 +57,7 @@ static enum smf_state_result app_active_run(void *o) {
     if (app->elapsed_seconds < UINT16_MAX) {
       app->elapsed_seconds++;
     }
-    if (app->elapsed_seconds >= BRUSHING_DURATION_SECONDS) {
+    if (app->elapsed_seconds >= ble_get_brushing_duration()) {
       smf_set_state(SMF_CTX(app), &app_states[APP_STATE_DONE]);
     } else {
       ble_publish_state(app->current_mode, app->current_quadrant,
@@ -171,7 +169,7 @@ static void app_done_entry(void *o) {
    * "session complete" value while we blink. (active_exit already stopped
    * the periodic ticker, so elapsed will not advance further.)
    */
-  app->elapsed_seconds = BRUSHING_DURATION_SECONDS;
+  app->elapsed_seconds = ble_get_brushing_duration();
   LOG_INF("Brushing complete! Blinking LEDs...");
   set_led_anim(ANIM_BLINK_ALL);
   ble_publish_state(app->current_mode, app->current_quadrant,

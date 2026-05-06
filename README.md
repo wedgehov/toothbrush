@@ -87,7 +87,7 @@ flowchart LR
 
     subgraph BLE [ble_service.c]
         BLEFSM[BLE FSM<br/>ADVERTISING / CONNECTED]
-        BLEGATT[GATT Server<br/>State + Command]
+        BLEGATT[GATT Server<br/>State + Duration]
     end
 
     PHONE((Phone)) <-->|BLE radio| BLEGATT
@@ -103,13 +103,13 @@ flowchart LR
     DBFSM -->|button_pressed_q| ROUTER
     ROUTER -->|translate to app event| APPFSM
     APPTIMER -->|app_event_q| ROUTER
-    BLEGATT -->|app_event_q| ROUTER
     BLEFSM -->|ble_event_q| ROUTER
     ROUTER -->|dispatch| APPFSM
     ROUTER -->|dispatch| BLEFSM
 
     APPFSM -->|set_led_anim<br/>led_anim_set_quadrant| WORK
     APPFSM -->|ble_publish_state| BLEGATT
+    APPFSM -->|ble_get_brushing_duration| BLEGATT
     WORK --> LED
 ```
 
@@ -119,7 +119,7 @@ flowchart LR
 | -------------------- | ---------------------------------------------- | --------------- | ------------------------- |
 | `button_event_q`     | GPIO ISRs, debounce `k_timer` ISRs             | Debounce FSMs   | `struct button_event`     |
 | `button_pressed_q`   | Debounce FSM (`IDLE` state)                    | `main` router   | `enum button_id`          |
-| `app_event_q`        | `main` router, brushing `k_timer`, BLE writes  | App HSM         | `enum app_event_type`     |
+| `app_event_q`        | `main` router, brushing `k_timer`              | App HSM         | `enum app_event_type`     |
 | `ble_event_q`        | Zephyr connection callbacks                    | BLE FSM         | `enum ble_event_type`     |
 
 Why three queues instead of one? **Each layer speaks its own vocabulary.**
@@ -127,10 +127,11 @@ The debounce layer deals in raw electrical edges. The router translates
 *"button N was pressed"* into a semantic application event
 (*"power was pressed"*). The application FSM only ever sees clean,
 high-level intent. This separation makes each layer independently testable
-and replaceable — for example, the BLE module enqueues `app_event_q` events
-directly when the phone writes to the Command characteristic, so the
-application HSM cannot tell whether a press came from a real button or
-from the phone.
+and replaceable — note for example how the BLE module is *not* a producer
+on `app_event_q`: the phone is intentionally an **observer** of the
+toothbrush state, not a remote control. It can configure the brushing
+session length via the Duration characteristic, but the running mode and
+quadrant are owned exclusively by the physical buttons.
 
 ### Why `k_poll`?
 
@@ -199,13 +200,14 @@ stateDiagram-v2
         - POWER_PRESSED to OFF
         - NEXT/PREV to rotate quadrant
         - TIMER_EXPIRED ticks elapsed_seconds++,
-          republishes State, transitions to DONE at 120
+          republishes State, transitions to DONE
+          when elapsed >= configured duration
         entry: start 1 Hz periodic timer, elapsed=0
         exit:  stop the timer
     end note
 
     ACTIVE --> OFF : POWER_PRESSED
-    ACTIVE --> DONE : elapsed_seconds == 120
+    ACTIVE --> DONE : elapsed_seconds >= duration
 
     DONE --> OFF : TIMER_EXPIRED (3 s) or POWER_PRESSED
     note right of DONE
@@ -217,11 +219,12 @@ stateDiagram-v2
 The brushing session timer is a **single periodic `k_timer`** that ticks at
 1 Hz while the FSM is in `ACTIVE`. Each tick increments `elapsed_seconds`
 and republishes the State characteristic over BLE so the phone can render
-a live progress indicator. When `elapsed_seconds` hits the session length
-(120 s) the FSM transitions to `DONE`, which blinks all 4 LEDs for 3
-seconds before powering off. Exiting `ACTIVE` (early power-off, or
-transition to `DONE`) stops the periodic ticker; `DONE` re-uses the same
-`k_timer` as a single-shot 3-second blink timer.
+a live progress indicator. When `elapsed_seconds` hits the configured
+session length (`ble_get_brushing_duration()`, default 120 s) the FSM
+transitions to `DONE`, which blinks all 4 LEDs for 3 seconds before
+powering off. Exiting `ACTIVE` (early power-off, or transition to `DONE`)
+stops the periodic ticker; `DONE` re-uses the same `k_timer` as a
+single-shot 3-second blink timer.
 
 ### 3. BLE Connection FSM (`ble_service.c`)
 
@@ -253,15 +256,24 @@ The toothbrush is exposed as a BLE peripheral named **`Toothbrush`** with
 one custom 128-bit service. UUID base:
 `a6c5e9f2-7d4b-4a89-ba37-1c5f2ae311XX`.
 
-| Char     | UUID suffix | Properties           | Payload    | Direction        |
-| -------- | ----------- | -------------------- | ---------- | ---------------- |
-| State    | `…01`       | Read + Notify        | 4 bytes    | Toothbrush → App |
-| Command  | `…02`       | Write / Write-no-rsp | 1 byte     | App → Toothbrush |
+| Char     | UUID suffix | Properties     | Payload             | Direction        |
+| -------- | ----------- | -------------- | ------------------- | ---------------- |
+| State    | `…01`       | Read + Notify  | 4 bytes             | Toothbrush → App |
+| Duration | `…03`       | Read + Write   | 2 bytes (uint16 LE) | App ↔ Toothbrush |
 
 Each characteristic also carries a Bluetooth-standard
 *Characteristic User Description* (CUD, `0x2901`) descriptor so that
 generic GATT browsers (nRF Connect, LightBlue, etc.) display them as
-"Toothbrush State" and "Toothbrush Command" rather than as raw UUIDs.
+"Toothbrush State" and "Brushing Duration (s)" rather than as raw UUIDs.
+
+> **Design note: BLE is observability + configuration only.** The phone
+> cannot drive the running mode, quadrant, or power state remotely — those
+> are owned exclusively by the physical buttons. The phone can *observe*
+> everything via the State Notify stream and *configure* the session
+> length via the Duration characteristic. The Duration characteristic
+> intentionally exposes only standard *Write (with response)*; no
+> *Write-Without-Response*, so the app must wait for an ACK before it
+> updates its own UI, keeping the two sides in sync.
 
 **State payload** (4 bytes, little-endian):
 
@@ -269,7 +281,7 @@ generic GATT browsers (nRF Connect, LightBlue, etc.) display them as
 | ------- | ----------------- | ------------------------------------------------------ |
 | `0`     | mode              | `0=OFF, 1=CLEAN, 2=WHITE, 3=GUM_CARE, 4=DONE`          |
 | `1`     | quadrant          | `1..4`                                                 |
-| `2..3`  | elapsed_seconds   | `uint16` LE, seconds since the brushing session started; `0` while OFF, pinned to the session length (`120`) while DONE |
+| `2..3`  | elapsed_seconds   | `uint16` LE, seconds since the brushing session started; `0` while OFF, pinned to the configured session length while DONE |
 
 Notifications are emitted on every meaningful change:
 - mode change (entering OFF / CLEAN / WHITE / GUM_CARE / DONE),
@@ -277,16 +289,12 @@ Notifications are emitted on every meaningful change:
 - once per second while the toothbrush is in `ACTIVE`, so the phone can
   drive a live progress indicator without polling.
 
-**Command payload** is a single byte that maps 1:1 to the physical buttons
-and is fed into `app_event_q`, so the application HSM cannot tell whether
-a press came from hardware or from the phone:
+**Duration payload** is a single `uint16` (little-endian) carrying the
+desired brushing session length, in seconds:
 
-| Byte | Effect                  |
-| ---- | ----------------------- |
-| `0x01` | POWER (toggle ON/OFF) |
-| `0x02` | MODE (cycle modes)    |
-| `0x03` | NEXT quadrant         |
-| `0x04` | PREV quadrant         |
+| Field    | Range            | Behaviour                                                                |
+| -------- | ---------------- | ------------------------------------------------------------------------ |
+| seconds  | `30..600`        | Default `120`. Writes outside this window are rejected with `BT_ATT_ERR_VALUE_NOT_ALLOWED`. Writes are accepted at any time, including mid-session: the next 1 Hz tick honours the new value, so shrinking the duration below the current `elapsed_seconds` will end the session at the next tick. |
 
 ---
 
@@ -298,7 +306,8 @@ src/
 ├── button_debounce.[ch]# 4x debounce FSM, GPIO + timer ISRs
 ├── app_fsm.[ch]        # Application HSM, brushing timer
 ├── led_anim.[ch]       # PWM LED animations on a workqueue
-└── ble_service.[ch]    # GATT service, advertising, command/state bridge
+└── ble_service.[ch]    # GATT service, advertising, state notifications,
+                        # configurable brushing duration
 ```
 
 Modules are intentionally decoupled:
@@ -306,15 +315,18 @@ Modules are intentionally decoupled:
 - `button_debounce` knows nothing about the application — it just publishes
   *"button X was pressed"*.
 - `app_fsm` knows nothing about hardware — it consumes app events and calls
-  into `led_anim` and `ble_service`.
+  into `led_anim` and `ble_service` (`ble_publish_state`,
+  `ble_get_brushing_duration`).
 - `led_anim` is a pure active object: only its own workqueue handler reads
   or writes animation state; everything else goes through an internal
   command queue.
 - `ble_service` runs its own small FSM (ADVERTISING / CONNECTED) that
-  re-arms the radio after every disconnect. It also translates GATT writes
-  into events on `app_event_q` and forwards application state changes via
-  `bt_gatt_notify`. It does not share any data structures with the rest of
-  the firmware.
+  re-arms the radio after every disconnect. It owns the GATT server,
+  forwards application state changes via `bt_gatt_notify`, and stores the
+  configurable brushing duration set by the phone. It does not enqueue
+  events into `app_event_q` — `app_fsm` simply *reads* the duration value
+  on its 1 Hz tick. No shared data structures with the rest of the
+  firmware.
 - `main.c` is the only file that knows about all the others.
 
 ### Concurrency Notes
@@ -329,9 +341,13 @@ Modules are intentionally decoupled:
   `enqueue_button_event` (ISR context) increment an `atomic_t` counter
   instead, exposed via `button_debounce_get_dropped_events()`.
 - **BLE thread context.** GATT write callbacks run on the BT RX thread, so
-  the command-write handler enqueues the translated event with `K_NO_WAIT`
-  and returns immediately. `bt_gatt_notify` is also non-blocking — the
-  controller buffers the notification in its own TX queue.
+  the duration-write handler does its bounds check and a single `uint16_t`
+  store, then returns immediately. `app_fsm` reads that same value once
+  per second from its own thread; the unsynchronised access is safe
+  because a `uint16_t` write is atomic on the Cortex-M, and a stale read
+  is at most one tick behind reality. `bt_gatt_notify` is also
+  non-blocking — the controller buffers the notification in its own TX
+  queue.
 
 ---
 
@@ -370,12 +386,21 @@ Defines the four button aliases and three additional `pwm_ledN` nodes
 
 ---
 
-## What's Next
+## Roadmap / TODO
 
-- **Phase 3 — Companion mobile app.** Drive and observe the toothbrush from
-  a phone (e.g. native Swift / SwiftUI on iOS using CoreBluetooth) by
-  subscribing to the State characteristic and writing to the Command
-  characteristic. The on-device firmware should not need any further
-  changes.
-- **Optional polish.** Pairing/bonding, OTA DFU via MCUmgr, and persisting
-  the last-used mode across power cycles.
+**Phase 3 — Companion mobile app.** Native Swift / SwiftUI iOS app that
+subscribes to State for live progress and writes Duration to configure
+the session length. No firmware changes required.
+
+**Firmware polish (deferred):**
+
+- [ ] Battery Service (`0x180F`) — read VDD via SAADC, notify on change.
+- [ ] Device Information Service (`0x180A`) — manufacturer / model / FW
+      version strings.
+- [ ] Persist `brushing_duration_seconds` across reboots via the `settings`
+      subsystem.
+- [ ] Pairing / bonding with LE Secure Connections so only the bonded
+      central can write Duration.
+- [ ] OTA firmware update via MCUmgr / SMP.
+- [ ] Connection-parameter update after the first few seconds (longer
+      interval → lower power).
