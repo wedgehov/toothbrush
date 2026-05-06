@@ -1,0 +1,6 @@
+# Zephyr build directory
+build/
+
+# Editor / tooling caches
+.cache/
+.vscode/

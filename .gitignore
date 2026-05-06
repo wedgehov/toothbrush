@@ -1,8 +1,2 @@
-# Zephyr build directory
-build/
-
 # OS generated files
 .DS_Store
-.cache/
-
-.vscode/
