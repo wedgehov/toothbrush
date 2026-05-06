@@ -3,3 +3,11 @@
 
 # VS Code / Cursor workspace settings (often machine-specific paths)
 **/.vscode/
+
+# Xcode
+xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+build/
+*.xcuserstate
+.swiftpm/xcode/xcuserdata/
